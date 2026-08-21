@@ -4286,16 +4286,22 @@ function exceedsDailySubjectLimit(lesson,period,currentSchedule){
 
     const lessonSubjects = getLessonSubjects(lesson);
     const day = period.day;
+    const lessonPeriodsOnDay = getSchedulePeriods(lesson)
+        .filter(itemPeriod=>itemPeriod.day===day).length;
 
     return lessonSubjects.some(subject=>{
 
-        const count = currentSchedule.filter(item=>
-            item.className===lesson.className &&
-            getLessonSubjects(item).includes(subject) &&
-            getSchedulePeriods(item).some(itemPeriod=>itemPeriod.day===day)
-        ).length;
+        const count = currentSchedule.reduce((total,item)=>{
+            if(item.className!==lesson.className ||
+               !getLessonSubjects(item).includes(subject)){
+                return total;
+            }
 
-        return count + 1 > 2;
+            return total + getSchedulePeriods(item)
+                .filter(itemPeriod=>itemPeriod.day===day).length;
+        },0);
+
+        return count + lessonPeriodsOnDay > 2;
 
     });
 
@@ -4349,7 +4355,8 @@ function validateScheduleRules(schedule){
             const subjectCounts = {};
             dayItems.forEach(item=>{
                 getLessonSubjects(item).forEach(subject=>{
-                    subjectCounts[subject]=(subjectCounts[subject] || 0)+1;
+                    subjectCounts[subject]=(subjectCounts[subject] || 0) +
+                        getSchedulePeriods(item).filter(period=>period.day===day).length;
                 });
             });
 
@@ -4461,7 +4468,7 @@ function indexedPlacementCreatesGap(lesson,occupiedPeriods,state){
 
 }
 
-function canPlaceLessonIndexed(lesson,period,state){
+function canPlaceLessonIndexed(lesson,period,state,options={}){
 
     const occupiedPeriods=periodRangeFromStart(period,lesson.duration || 1);
     if(occupiedPeriods.length!==(lesson.duration || 1)) return false;
@@ -4469,7 +4476,8 @@ function canPlaceLessonIndexed(lesson,period,state){
     const subjects=getLessonSubjects(lesson);
     const teachers=getLessonTeachers(lesson);
 
-    if(indexedPlacementCreatesGap(lesson,occupiedPeriods,state)) return false;
+    if(options.enforceNoGaps !== false &&
+       indexedPlacementCreatesGap(lesson,occupiedPeriods,state)) return false;
 
     const daysSeen=new Set(occupiedPeriods.map(item=>item.day));
     for(const day of daysSeen){
@@ -4591,8 +4599,37 @@ function buildLessons(){
 
     const lessons=[];
     const guidedByClass = {};
+    const activeSubjects = getActiveSubjects();
+    const allClasses = getAllClasses();
 
-    getReadyGuidedSessions().forEach(session=>{
+    activeSubjects.forEach(subject=>{
+        allClasses.forEach(className=>{
+            const owners=(appState.teachers[subject] || [])
+                .filter(teacher=>Array.isArray(teacher.classes) && teacher.classes.includes(className));
+            if(owners.length !== 1){
+                throw new Error(
+                    `${subject} / ${className}: يجب أن يكون له أستاذ واحد فقط، الموجود: ${owners.length}`
+                );
+            }
+        });
+    });
+
+    const configuredGuidedSessions = getConfiguredGuidedSessions();
+    const invalidGuidedSessions = configuredGuidedSessions.filter(session=>
+        !session.subjects ||
+        !session.subjects.length ||
+        !session.subjects.every(subject=>activeSubjects.includes(subject)) ||
+        !isGuidedSessionReady(session)
+    );
+
+    if(invalidGuidedSessions.length){
+        const details = invalidGuidedSessions.map(session=>
+            `${session.className}: ${session.label || session.id}`
+        ).join("، ");
+        throw new Error(`الأعمال الموجهة غير مكتملة أو غير صالحة: ${details}`);
+    }
+
+    configuredGuidedSessions.forEach(session=>{
         guidedByClass[session.className] =
             guidedByClass[session.className] || [];
         guidedByClass[session.className].push(session);
@@ -4632,13 +4669,28 @@ function buildLessons(){
 
             teacher.classes.forEach(className=>{
 
-                const level = parseInt(className.charAt(0));
-                const totalHours = curriculum[subject][level-1];
+                const level = parseInt(className.charAt(0),10);
+                if(!Number.isInteger(level) || !curriculum[subject]){
+                    throw new Error(`بيانات غير صالحة للمادة أو القسم: ${subject} / ${className}`);
+                }
+
+                const totalHours = Number(curriculum[subject][level-1]);
+                if(!Number.isFinite(totalHours) || totalHours < 0){
+                    throw new Error(`عدد الساعات غير صالح: ${subject} / ${className}`);
+                }
+
                 const guidedHours = (guidedByClass[className] || [])
                     .filter(session=>session.subjects.includes(subject))
                     .reduce((total,session)=>total+session.duration,0);
-                                const remainingHours = Math.max(0,totalHours-guidedHours);
+                if(guidedHours > totalHours){
+                    throw new Error(`ساعات الأعمال الموجهة تتجاوز الساعات المطلوبة: ${subject} / ${className}`);
+                }
+
+                const remainingHours = Math.max(0,totalHours-guidedHours);
                 const unitDuration = getSubjectUnitDuration(subject);
+                if(!Number.isInteger(unitDuration) || unitDuration < 1){
+                    throw new Error(`مدة الوحدة غير صالحة للمادة: ${subject}`);
+                }
                 let unitIndex=0;
 
                 for(let remaining=remainingHours;remaining>0;remaining-=unitDuration){
@@ -4789,6 +4841,215 @@ function periodScore(
 }
 
 
+function lessonPriority(lesson){
+
+    // المرحلة 1: الأعمال الموجهة دائماً قبل الحصص العادية.
+    if(lesson.isGuided) return 0;
+
+    // المرحلة 2: المواد ذات الحجم الساعي الأكبر أولاً.
+    return 1;
+
+}
+
+function lessonVolumeHours(lesson){
+
+    const subjects=getLessonSubjects(lesson);
+    return Math.max(...subjects.map(subject=>
+        Number(appState.requiredHours?.[subject]) || 0
+    ),0);
+
+}
+
+function compareLessonsForDistribution(a,b){
+
+    const phaseDifference=lessonPriority(a)-lessonPriority(b);
+    if(phaseDifference) return phaseDifference;
+
+    const volumeDifference=lessonVolumeHours(b)-lessonVolumeHours(a);
+    if(volumeDifference) return volumeDifference;
+
+    const durationDifference=(b.duration || 1)-(a.duration || 1);
+    if(durationDifference) return durationDifference;
+
+    return countLessonRestrictions(b)-countLessonRestrictions(a);
+
+}
+
+function sortLessonsForSearch(lessons){
+
+    lessons.sort(compareLessonsForDistribution);
+    return lessons;
+
+}
+
+function checkDistributionFeasibility(lessons,periods,candidatePool,options={}){
+
+    const issues=[];
+    const impossibleLessons=[];
+    const classDemand=new Map();
+    const teacherDemand=new Map();
+
+    lessons.forEach(lesson=>{
+        const candidates=candidatePool.get(lesson.id) || [];
+        if(!candidates.length){
+            const item={
+                lessonId:lesson.id,
+                subject:lesson.subject,
+                className:lesson.className,
+                teachers:getLessonTeachers(lesson).map(teacher=>teacher.id),
+                reason:"لا توجد بداية ممكنة بعد تطبيق الفترات المغلقة والمدة والقيود الثابتة."
+            };
+            impossibleLessons.push(item);
+            issues.push(item.reason + ` (${lesson.className} / ${lesson.subject})`);
+        }
+
+        const duration=lesson.duration || 1;
+        classDemand.set(lesson.className,
+            (classDemand.get(lesson.className) || 0)+duration);
+        getLessonTeachers(lesson).forEach(teacher=>{
+            teacherDemand.set(teacher.id,
+                (teacherDemand.get(teacher.id) || 0)+duration);
+        });
+    });
+
+    for(const [className,demand] of classDemand){
+        const available=periods.filter(period=>
+            !isClassBlocked(className,period.key)
+        ).length;
+        if(demand>available){
+            issues.push(`القسم ${className} يحتاج ${demand} فترة، والمتاح له ${available} فقط.`);
+        }
+    }
+
+    for(const [teacherId,demand] of teacherDemand){
+        const available=periods.filter(period=>{
+            const teacher={id:teacherId};
+            return !isTeacherBlocked(teacher,period.key);
+        }).length;
+        if(demand>available){
+            issues.push(`الأستاذ ${teacherId} يحتاج ${demand} فترة، والمتاح له ${available} فقط.`);
+        }
+    }
+
+    return {
+        feasible:issues.length===0,
+        checkedBeforeSearch:true,
+        impossibleLessons:impossibleLessons,
+        issues:issues,
+        message:issues.length
+            ? `فشل الفحص المسبق: ${issues.length} سبباً يمنع التوزيع قبل بدء البحث.`
+            : "اجتاز الإدخال فحص قابلية التوزيع الأولي."
+    };
+
+}
+
+function cloneSchedule(schedule){
+
+    return schedule.map(item=>({
+        ...item,
+        subjects:[...getLessonSubjects(item)],
+        teachers:[...getLessonTeachers(item)],
+        periods:getSchedulePeriods(item).map(period=>({...period})),
+        period:item.period ? {...item.period} : item.period
+    }));
+
+}
+
+function countMapGaps(occupancy){
+
+    let gaps=0;
+    occupancy.forEach(indices=>{
+        if(indices.size<2) return;
+        const values=[...indices];
+        const min=Math.min(...values);
+        const max=Math.max(...values);
+        for(let index=min;index<=max;index++){
+            if(!indices.has(index)) gaps++;
+        }
+    });
+    return gaps;
+
+}
+
+function scheduleQualityCost(schedule){
+
+    const classOccupancy=new Map();
+    const teacherOccupancy=new Map();
+    const subjectDayCounts=new Map();
+    const teacherLoads=new Map();
+    let afternoonUnits=0;
+
+    const addPeriod=(map,key,index)=>{
+        if(!map.has(key)) map.set(key,new Set());
+        map.get(key).add(index);
+    };
+
+    schedule.forEach(item=>{
+        const periods=getSchedulePeriods(item);
+        const daysSeen=new Set();
+
+        periods.forEach(period=>{
+            const classKey=scheduleIndexKey(item.className,period.day,period.type);
+            addPeriod(classOccupancy,classKey,period.index);
+            if(period.type==="pm") afternoonUnits++;
+
+            getLessonTeachers(item).forEach(teacher=>{
+                const teacherKey=scheduleIndexKey(teacher.id,period.day,period.type);
+                addPeriod(teacherOccupancy,teacherKey,period.index);
+                teacherLoads.set(teacher.id,(teacherLoads.get(teacher.id) || 0)+1);
+            });
+            daysSeen.add(period.day);
+        });
+
+        getLessonSubjects(item).forEach(subject=>{
+            daysSeen.forEach(day=>{
+                const key=subjectDayKey(item.className,day,subject);
+                subjectDayCounts.set(key,(subjectDayCounts.get(key) || 0)+1);
+            });
+        });
+    });
+
+    let repeatedSubjectUnits=0;
+    subjectDayCounts.forEach(count=>{
+        repeatedSubjectUnits += Math.max(0,count-1);
+    });
+
+    const loads=[...teacherLoads.values()];
+    const average=loads.length ? loads.reduce((sum,value)=>sum+value,0)/loads.length : 0;
+    const imbalance=loads.reduce((sum,value)=>sum+Math.abs(value-average),0);
+
+    return countMapGaps(classOccupancy)*10 +
+        countMapGaps(teacherOccupancy)*6 +
+        repeatedSubjectUnits*5 +
+        afternoonUnits*3 +
+        imbalance*2;
+
+}
+
+function buildScheduleDiagnostics(lessons,candidatePool,timedOut=false){
+
+    const impossible=lessons.filter(lesson=>
+        !(candidatePool.get(lesson.id) || []).length
+    ).map(lesson=>({
+        lessonId:lesson.id,
+        subject:lesson.subject,
+        className:lesson.className,
+        teachers:getLessonTeachers(lesson).map(teacher=>teacher.id),
+        reason:"لا توجد فترة ثابتة متاحة بعد تطبيق القيود المسبقة."
+    }));
+
+    return {
+        timedOut:Boolean(timedOut),
+        impossibleLessons:impossible,
+        message: impossible.length
+            ? `توجد ${impossible.length} حصة لا تملك أي فترة ممكنة قبل بدء البحث.`
+            : timedOut
+                ? "انتهى حد البحث قبل العثور على جدول كامل أو قبل إثبات عدم وجوده."
+                : "لم يجد البحث جدولاً يحقق القيود الحالية."
+    };
+
+}
+
 /* =========================================================
    37. محرك التوليد الأولي
 ========================================================= */
@@ -4797,31 +5058,44 @@ function createSchedule(options={}){
 
     ensureRequiredHours();
 
-    const lessons = buildLessons();
-    const periods = getPeriods();
-    const schedule = [];
-    const candidatePool = new Map();
-    lessons.forEach(lesson=>candidatePool.set(lesson.id,getStaticLessonCandidates(lesson,periods)));
-    const indexState=createScheduleIndex();
-    const startTime = Date.now();
-    // لا يوجد حد زمني افتراضي؛ يمكن تمرير حد اختياري للاختبارات فقط.
-    const timeLimitMs = Number(options.timeLimitMs) || 0;
-    const maxNodes = Number(options.maxNodes) || 0;
-    let visitedNodes = 0;
-    let timedOut = false;
+    const lessons=sortLessonsForSearch(buildLessons());
+    const periods=getPeriods();
+    const schedule=[];
+    const candidatePool=new Map();
+    lessons.forEach(lesson=>candidatePool.set(
+        lesson.id,
+        getStaticLessonCandidates(lesson,periods)
+    ));
 
-    /*
-     * نضع الحصص الأصعب أولًا: الأعمال الموجهة الطويلة ثم الحصص
-     * ذات القيود الأعلى. هذا يقلل احتمالية الوصول إلى طريق مسدود.
-     */
-    lessons.sort((a,b)=>{
-        const durationDifference = (b.duration || 1) - (a.duration || 1);
-        if(durationDifference) return durationDifference;
-        return countLessonRestrictions(b)-countLessonRestrictions(a);
-    });
+    const feasibility=checkDistributionFeasibility(lessons,periods,candidatePool,options);
+    if(!feasibility.feasible){
+        return {
+            schedule:[],
+            unscheduled:lessons,
+            complete:false,
+            preflightFailed:true,
+            timedOut:false,
+            visitedNodes:0,
+            diagnostics:feasibility
+        };
+    }
+
+    const indexState=createScheduleIndex();
+    const startTime=Date.now();
+    const timeLimitMs=options.timeLimitMs == null
+        ? 20000
+        : Math.max(0,Number(options.timeLimitMs) || 0);
+    const maxNodes=options.maxNodes == null
+        ? 250000
+        : Math.max(0,Number(options.maxNodes) || 0);
+    const optimize=options.optimize !== false;
+    const enforceNoGaps=options.enforceNoGaps !== false;
+    let visitedNodes=0;
+    let timedOut=false;
+    let bestSchedule=null;
+    let bestCost=Infinity;
 
     function makeScheduleEntry(lesson,candidate){
-
         return {
             lessonId:lesson.id,
             subject:lesson.subject,
@@ -4834,118 +5108,98 @@ function createSchedule(options={}){
             period:candidate.period,
             periods:candidate.periods
         };
-
     }
 
     function getCandidates(lesson){
-
         const candidates=[];
-
         for(const period of (candidatePool.get(lesson.id) || [])){
-
-            if(canPlaceLessonIndexed(lesson,period,indexState)){
+            if(canPlaceLessonIndexed(lesson,period,indexState,{enforceNoGaps})){
                 candidates.push({
                     period:period,
                     periods:periodRangeFromStart(period,lesson.duration || 1),
                     score:periodScore(lesson,period,schedule)
                 });
             }
-
         }
-
-        // تجربة الفترات الأكثر ملاءمة أولًا، مع تفضيل المساحات الأقل ازدحامًا.
         candidates.sort((a,b)=>{
             if(b.score!==a.score) return b.score-a.score;
             return a.period.index-b.period.index;
         });
-
         return candidates;
-
     }
 
-    const remainingLessons = lessons.slice();
+    const remainingLessons=lessons.slice();
 
     function solve(){
-
         visitedNodes++;
 
         if(remainingLessons.length===0){
-            return true;
+            const cost=scheduleQualityCost(schedule);
+            if(cost<bestCost){
+                bestCost=cost;
+                bestSchedule=cloneSchedule(schedule);
+            }
+            return !optimize;
         }
 
-        if((maxNodes>0 && visitedNodes>maxNodes) || (timeLimitMs>0 && Date.now()-startTime>timeLimitMs)){
+        if((maxNodes>0 && visitedNodes>maxNodes) ||
+           (timeLimitMs>0 && Date.now()-startTime>timeLimitMs)){
             timedOut=true;
             return false;
         }
 
-        // اختيار الحصة ذات أقل عدد من الفترات الممكنة حاليًا (MRV).
         let selectedIndex=-1;
         let selectedCandidates=null;
-
         for(let i=0;i<remainingLessons.length;i++){
-
             const candidates=getCandidates(remainingLessons[i]);
-
-            if(!candidates.length){
-                return false;
-            }
-
+            if(!candidates.length) return false;
             if(selectedCandidates===null || candidates.length<selectedCandidates.length){
                 selectedIndex=i;
                 selectedCandidates=candidates;
-
-                if(candidates.length===1){
-                    break;
-                }
+                if(candidates.length===1) break;
             }
-
         }
 
         const lesson=remainingLessons.splice(selectedIndex,1)[0];
-
         for(const candidate of selectedCandidates){
-
             const entry=makeScheduleEntry(lesson,candidate);
             schedule.push(entry);
             updateScheduleIndex(indexState,entry,1);
 
-            if(solve()){
-                return true;
-            }
+            if(solve()) return true;
 
             const removed=schedule.pop();
             updateScheduleIndex(indexState,removed,-1);
-
-            if(timedOut){
-                remainingLessons.splice(selectedIndex,0,lesson);
-                return false;
-            }
-
+            if(timedOut) break;
         }
 
         remainingLessons.splice(selectedIndex,0,lesson);
         return false;
-
     }
 
     const solved=solve();
+    const chosen=bestSchedule || (solved ? cloneSchedule(schedule) : null);
 
-    if(solved && schedule.length===lessons.length && validateScheduleRules(schedule)){
+    if(chosen && chosen.length===lessons.length && validateScheduleRules(chosen)){
         return {
-            schedule:schedule,
+            schedule:chosen,
             unscheduled:[],
             complete:true,
-            visitedNodes:visitedNodes
+            timedOut:timedOut,
+            visitedNodes:visitedNodes,
+            bestCost:Number.isFinite(bestCost) ? bestCost : null,
+            diagnostics:buildScheduleDiagnostics(lessons,candidatePool,timedOut)
         };
     }
 
-    // لا نعيد جدولًا جزئيًا أبدًا. النتيجة غير المكتملة تُعرض للتشخيص فقط.
     return {
         schedule:[],
         unscheduled:lessons,
         complete:false,
         timedOut:timedOut,
-        visitedNodes:visitedNodes
+        visitedNodes:visitedNodes,
+        bestCost:Number.isFinite(bestCost) ? bestCost : null,
+        diagnostics:buildScheduleDiagnostics(lessons,candidatePool,timedOut)
     };
 
 }
@@ -4953,182 +5207,56 @@ function createSchedule(options={}){
 // واجهة واضحة لمحرك توزيع الحصص، ويستعملها زر إنشاء الجداول.
 function distributeSchedule(options={}){
 
-    const cacheKey=options.useCache===false ? null : getDistributionCacheKey();
-    if(cacheKey && distributionResultCache.has(cacheKey)){
-        return cloneDistributionResult(distributionResultCache.get(cacheKey),true);
-    }
-
-    const result=createSchedule(options);
-    cacheSuccessfulDistribution(cacheKey,result);
-    return result;
-
-}
-
-function createFastSchedule(options={}){
-
-    ensureRequiredHours();
-
-    const lessons=buildLessons();
-    const periods=getPeriods();
-    const attempts=Math.max(1,Number(options.attempts) || 12);
-    const candidatePool=new Map();
-    lessons.forEach(lesson=>candidatePool.set(lesson.id,getStaticLessonCandidates(lesson,periods)));
-
-    function makeEntry(lesson,candidate){
-        return {
-            lessonId:lesson.id,
-            subject:lesson.subject,
-            subjects:getLessonSubjects(lesson),
-            className:lesson.className,
-            teacher:lesson.teacher,
-            teachers:getLessonTeachers(lesson),
-            isGuided:Boolean(lesson.isGuided),
-            duration:lesson.duration || 1,
-            period:candidate.period,
-            periods:candidate.periods
-        };
-    }
-
-    function hasForwardDeadEnd(remaining,indexState){
-
-        for(const lesson of remaining){
-            const hasCandidate=(candidatePool.get(lesson.id) || [])
-                .some(period=>canPlaceLessonIndexed(lesson,period,indexState));
-            if(!hasCandidate) return true;
-        }
-
-        return false;
-
-    }
-
-    for(let attempt=0;attempt<attempts;attempt++){
-
-        const schedule=[];
-        const indexState=createScheduleIndex();
-        const remaining=lessons.slice();
-        let seed=attempt+17;
-        const random=()=>{
-            seed=(seed*9301+49297)%233280;
-            return seed/233280;
-        };
-        let failed=false;
-
-        while(remaining.length){
-
-            let selectedIndex=-1;
-            let selectedCandidates=null;
-            let selectedDifficulty=-1;
-
-            for(let i=0;i<remaining.length;i++){
-
-                const lesson=remaining[i];
-                const candidates=[];
-
-                for(const period of (candidatePool.get(lesson.id) || [])){
-                    if(canPlaceLessonIndexed(lesson,period,indexState)){
-                        candidates.push({
-                            period:period,
-                            periods:periodRangeFromStart(period,lesson.duration || 1),
-                            score:periodScore(lesson,period,schedule)
-                        });
-                    }
-                }
-
-                if(!candidates.length){
-                    failed=true;
-                    break;
-                }
-
-                candidates.sort((a,b)=>b.score-a.score);
-                const difficulty=(lesson.duration || 1)*100-countLessonRestrictions(lesson);
-
-                if(selectedCandidates===null || candidates.length<selectedCandidates.length ||
-                    (candidates.length===selectedCandidates.length && difficulty>selectedDifficulty)){
-                    selectedIndex=i;
-                    selectedCandidates=candidates;
-                    selectedDifficulty=difficulty;
-                }
-
-            }
-
-            if(failed) break;
-
-            const top=attempt===0 ? 1 : Math.min(3,selectedCandidates.length);
-            const selectedCandidate=selectedCandidates[Math.floor(random()*top)];
-            const lesson=remaining.splice(selectedIndex,1)[0];
-            const entry=makeEntry(lesson,selectedCandidate);
-            schedule.push(entry);
-            updateScheduleIndex(indexState,entry,1);
-
-            // فحص استباقي دوري يمنع السير في فرع سيحرم حصة لاحقة من كل الخيارات.
-            if(schedule.length%4===0 && hasForwardDeadEnd(remaining,indexState)){
-                updateScheduleIndex(indexState,schedule.pop(),-1);
-                remaining.splice(selectedIndex,0,lesson);
-                failed=true;
-            }
-
-        }
-
-        if(!failed && schedule.length===lessons.length && validateScheduleRules(schedule)){
-            return {
-                schedule:schedule,
-                unscheduled:[],
-                complete:true,
-                fast:true,
-                attempts:attempt+1
-            };
-        }
-
-    }
-
-    return {
-        schedule:[],
-        unscheduled:lessons,
-        complete:false,
-        fast:true,
-        attempts:attempts
-    };
+    return createSchedule(options);
 
 }
 
 // محرك غير حاجب: ينفذ البحث على دفعات قصيرة ويعيد التحكم للمتصفح بين الدفعات.
-function distributeScheduleAsync(onProgress,onDone){
+function distributeScheduleAsync(onProgress,onDone,options={}){
 
     try{
-
         ensureRequiredHours();
-        const cacheKey=getDistributionCacheKey();
 
-        if(distributionResultCache.has(cacheKey)){
-            const cached=cloneDistributionResult(distributionResultCache.get(cacheKey),true);
-            if(typeof onProgress === "function") onProgress({scheduledCount:cached.schedule.length,totalLessons:cached.schedule.length,visitedNodes:0,bestDepth:cached.schedule.length,cacheHit:true});
-            onDone(cached);
-            return;
-        }
-
-        const fastResult=createFastSchedule({attempts:12});
-        if(fastResult.complete){
-            if(typeof onProgress === "function") onProgress({scheduledCount:fastResult.schedule.length,totalLessons:fastResult.schedule.length,visitedNodes:0,bestDepth:fastResult.schedule.length,fast:true});
-            cacheSuccessfulDistribution(cacheKey,fastResult);
-            onDone(fastResult);
-            return;
-        }
-
-        const lessons=buildLessons();
+        const lessons=sortLessonsForSearch(buildLessons());
         const periods=getPeriods();
         const schedule=[];
         const candidatePool=new Map();
-        lessons.forEach(lesson=>candidatePool.set(lesson.id,getStaticLessonCandidates(lesson,periods)));
+        lessons.forEach(lesson=>candidatePool.set(
+            lesson.id,
+            getStaticLessonCandidates(lesson,periods)
+        ));
+
+        const feasibility=checkDistributionFeasibility(lessons,periods,candidatePool,options);
+        if(!feasibility.feasible){
+            onDone({
+                schedule:[],
+                unscheduled:lessons,
+                complete:false,
+                preflightFailed:true,
+                timedOut:false,
+                visitedNodes:0,
+                bestDepth:0,
+                diagnostics:feasibility
+            });
+            return;
+        }
+
         const indexState=createScheduleIndex();
         const remainingLessons=lessons.slice();
+        const startTime=Date.now();
+        const timeLimitMs=options.timeLimitMs == null
+            ? 20000
+            : Math.max(0,Number(options.timeLimitMs) || 0);
+        const maxNodes=options.maxNodes == null
+            ? 250000
+            : Math.max(0,Number(options.maxNodes) || 0);
+        const optimize=options.optimize !== false;
+        const enforceNoGaps=options.enforceNoGaps !== false;
         let visitedNodes=0;
         let maxDepth=0;
-
-        lessons.sort((a,b)=>{
-            const durationDifference=(b.duration || 1)-(a.duration || 1);
-            if(durationDifference) return durationDifference;
-            return countLessonRestrictions(b)-countLessonRestrictions(a);
-        });
+        let timedOut=false;
+        let bestSchedule=null;
+        let bestCost=Infinity;
 
         function makeEntry(lesson,candidate){
             return {
@@ -5146,11 +5274,9 @@ function distributeScheduleAsync(onProgress,onDone){
         }
 
         function getCandidatesFor(lesson){
-
             const candidates=[];
-
             for(const period of (candidatePool.get(lesson.id) || [])){
-                if(canPlaceLessonIndexed(lesson,period,indexState)){
+                if(canPlaceLessonIndexed(lesson,period,indexState,{enforceNoGaps})){
                     candidates.push({
                         period:period,
                         periods:periodRangeFromStart(period,lesson.duration || 1),
@@ -5158,12 +5284,10 @@ function distributeScheduleAsync(onProgress,onDone){
                     });
                 }
             }
-
             candidates.sort((a,b)=>{
                 if(b.score!==a.score) return b.score-a.score;
                 return a.period.index-b.period.index;
             });
-
             return candidates;
         }
 
@@ -5172,211 +5296,102 @@ function distributeScheduleAsync(onProgress,onDone){
                 visitedNodes:visitedNodes,
                 scheduledCount:schedule.length,
                 totalLessons:lessons.length,
-                bestDepth:maxDepth
+                bestDepth:maxDepth,
+                bestCost:Number.isFinite(bestCost) ? bestCost : null,
+                timedOut:timedOut
             };
         }
 
         function* solveGenerator(){
-
             visitedNodes++;
             maxDepth=Math.max(maxDepth,schedule.length);
 
-            if(visitedNodes % 24 === 0){
-                yield snapshot();
-            }
+            if(visitedNodes % 24 === 0) yield snapshot();
 
             if(remainingLessons.length===0){
-                return true;
+                const cost=scheduleQualityCost(schedule);
+                if(cost<bestCost){
+                    bestCost=cost;
+                    bestSchedule=cloneSchedule(schedule);
+                }
+                return !optimize;
+            }
+
+            if((maxNodes>0 && visitedNodes>maxNodes) ||
+               (timeLimitMs>0 && Date.now()-startTime>timeLimitMs)){
+                timedOut=true;
+                return false;
             }
 
             let selectedIndex=-1;
             let selectedCandidates=null;
-
             for(let i=0;i<remainingLessons.length;i++){
-
                 const candidates=getCandidatesFor(remainingLessons[i]);
-
-                if(!candidates.length){
-                    return false;
-                }
-
+                if(!candidates.length) return false;
                 if(selectedCandidates===null || candidates.length<selectedCandidates.length){
                     selectedIndex=i;
                     selectedCandidates=candidates;
                     if(candidates.length===1) break;
                 }
-
             }
 
             const lesson=remainingLessons.splice(selectedIndex,1)[0];
-
             for(const candidate of selectedCandidates){
-
                 const entry=makeEntry(lesson,candidate);
                 schedule.push(entry);
                 updateScheduleIndex(indexState,entry,1);
 
                 const solved=yield* solveGenerator();
-                if(solved){
-                    return true;
-                }
+                if(solved) return true;
 
                 const removed=schedule.pop();
                 updateScheduleIndex(indexState,removed,-1);
                 yield snapshot();
-
+                if(timedOut) break;
             }
 
             remainingLessons.splice(selectedIndex,0,lesson);
             return false;
-
         }
 
         const iterator=solveGenerator();
-
         function pump(){
-
             try{
-
                 const step=iterator.next();
-
                 if(!step.done){
                     if(typeof onProgress === "function") onProgress(step.value);
                     setTimeout(pump,0);
                     return;
                 }
 
-                const complete=Boolean(step.value && schedule.length===lessons.length && validateScheduleRules(schedule));
+                const chosen=bestSchedule || (step.value ? cloneSchedule(schedule) : null);
+                const complete=Boolean(chosen && chosen.length===lessons.length &&
+                    validateScheduleRules(chosen));
 
-                if(typeof onProgress === "function") onProgress({...snapshot(),complete});
+                if(typeof onProgress === "function"){
+                    onProgress({...snapshot(),scheduledCount:complete ? chosen.length : schedule.length,complete});
+                }
 
-                const finalResult={
-                    schedule:complete?schedule:[],
-                    unscheduled:complete?[]:lessons,
+                onDone({
+                    schedule:complete ? chosen : [],
+                    unscheduled:complete ? [] : lessons,
                     complete:complete,
+                    timedOut:timedOut,
                     visitedNodes:visitedNodes,
-                    bestDepth:maxDepth
-                };
-                cacheSuccessfulDistribution(cacheKey,finalResult);
-                onDone(finalResult);
-
+                    bestDepth:maxDepth,
+                    bestCost:Number.isFinite(bestCost) ? bestCost : null,
+                    diagnostics:buildScheduleDiagnostics(lessons,candidatePool,timedOut)
+                });
             }catch(error){
                 onDone({error:error});
             }
-
         }
-
         pump();
-
     }catch(error){
         onDone({error:error});
     }
 
 }
-
-
-/* =========================================================
-   38. مؤقت إنشاء الجداول
-========================================================= */
-
-const distributionResultCache=new Map();
-
-function getDistributionCacheKey(){
-
-    const teacherState=Object.fromEntries(
-        Object.entries(appState.teachers || {}).map(([subject,teachers])=>[
-            subject,
-            (Array.isArray(teachers)?teachers:[]).map(teacher=>({
-                id:teacher.id,
-                classes:[...(teacher.classes || [])]
-            }))
-        ])
-    );
-
-    const settings={
-        morningPreference:document.getElementById("morningPreference")?.value || "",
-        spreadPreference:document.getElementById("spreadPreference")?.value || ""
-    };
-
-    return JSON.stringify({
-        periods:appState.periods,
-        classes:appState.classes,
-        activeSubjects:appState.activeSubjects,
-        teachers:teacherState,
-        guidedSessions:appState.guidedSessions,
-        constraints:appState.constraints,
-        settings
-    });
-
-}
-
-function cloneDistributionResult(result,cacheHit=false){
-    return {
-        ...result,
-        schedule:JSON.parse(JSON.stringify(result.schedule || [])),
-        unscheduled:JSON.parse(JSON.stringify(result.unscheduled || [])),
-        cacheHit
-    };
-}
-
-function cacheSuccessfulDistribution(cacheKey,result){
-
-    if(!cacheKey || !result?.complete) return;
-    distributionResultCache.set(cacheKey,cloneDistributionResult(result,false));
-
-    // الاحتفاظ بآخر ثلاث نتائج فقط حتى لا تستهلك الذاكرة.
-    while(distributionResultCache.size>3){
-        distributionResultCache.delete(distributionResultCache.keys().next().value);
-    }
-
-}
-
-function formatGenerationTime(totalSeconds){
-
-    const minutes = Math.floor(totalSeconds/60);
-    const seconds = totalSeconds % 60;
-    return String(minutes).padStart(2,"0") + ":" + String(seconds).padStart(2,"0");
-
-}
-
-function updateGenerationTimer(){
-
-    const elapsed = Math.floor((Date.now()-generationStartedAt)/1000);
-    const timer = document.getElementById("generationElapsed");
-    if(timer) timer.innerText=formatGenerationTime(elapsed);
-
-}
-
-function startGenerationTimer(){
-
-    generationStartedAt=Date.now();
-    updateGenerationTimer();
-    clearInterval(generationTimer);
-    generationTimer=setInterval(updateGenerationTimer,250);
-
-    const label=document.getElementById("generationProgressLabel");
-    const hint=document.getElementById("generationProgressHint");
-    if(label) label.innerText="البحث عن توزيع كامل...";
-    if(hint) hint.innerText="الوقت المعروض هو الوقت المنقضي. لن يتم اعتماد جدول جزئي.";
-
-}
-
-function stopGenerationTimer(completed=false){
-
-    clearInterval(generationTimer);
-    generationTimer=null;
-    updateGenerationTimer();
-
-    const label=document.getElementById("generationProgressLabel");
-    const hint=document.getElementById("generationProgressHint");
-
-    if(label) label.innerText=completed ? "اكتمل التوزيع" : "انتهى البحث دون حل كامل";
-    if(hint) hint.innerText=completed
-        ? "تم توزيع جميع الحصص بنجاح."
-        : "عدّل القيود ثم أعد المحاولة؛ لن يتم اعتماد جدول ناقص.";
-
-}
-
 
 /* =========================================================
    39. تشغيل التوليد
@@ -5386,6 +5401,9 @@ function generateTimetables(){
 
     ensureRequiredHours();
     startGenerationTimer();
+
+    const previousUnscheduled=document.getElementById("unscheduledLessonsArea");
+    if(previousUnscheduled) previousUnscheduled.remove();
 
     document.getElementById("generationPanel").style.display="none";
     document.getElementById("loadingArea").style.display="block";
@@ -5398,7 +5416,7 @@ function generateTimetables(){
 
     setTimeout(()=>{
 
-        status.innerText="جاري توزيع الحصص دون تجميد الواجهة...";
+        status.innerText="جاري فحص قابلية التوزيع ثم التوزيع المرحلي...";
 
         distributeScheduleAsync(
             progress=>{
@@ -5439,6 +5457,12 @@ function generateTimetables(){
                 document.getElementById("loadingArea").style.display="none";
                 showGenerationResults(result);
 
+            },
+            {
+                timeLimitMs:30000,
+                maxNodes:300000,
+                optimize:true,
+                enforceNoGaps:true
             }
         );
 
@@ -5531,6 +5555,29 @@ function showGenerationResults(result){
         `;
 
 
+    if(result.timedOut){
+        document
+            .getElementById("generationStats")
+            .innerHTML += `
+                <div class="warning-box">
+                    انتهى حد البحث بعد العثور على أفضل جدول متاح حتى الآن؛
+                    لذلك لا يعني ذلك بالضرورة أن الجدول هو الحل الأمثل رياضياً.
+                    عدد العقد المفحوصة: <strong>${result.visitedNodes || 0}</strong>.
+                </div>
+            `;
+    }
+
+    if(unscheduled>0 && result.diagnostics && result.diagnostics.message){
+        document
+            .getElementById("generationStats")
+            .innerHTML += `
+                <div class="danger-box">
+                    <strong>نتيجة الفحص المسبق:</strong>
+                    ${result.diagnostics.message}
+                </div>
+            `;
+    }
+
     if(unscheduled===0){
 
         document
@@ -5573,7 +5620,8 @@ function showGenerationResults(result){
             `;
 
         showUnscheduledLessons(
-            result.unscheduled
+            result.unscheduled,
+            result
         );
 
     }
@@ -5595,93 +5643,55 @@ function showGenerationResults(result){
    40. الحصص غير المبرمجة
 ========================================================= */
 
-function showUnscheduledLessons(lessons){
+function showUnscheduledLessons(lessons,result={}){
 
-    if(!lessons.length)
-        return;
+    const oldArea=document.getElementById("unscheduledLessonsArea");
+    if(oldArea) oldArea.remove();
 
+    if(!lessons.length) return;
 
     let html=`
-
-        <div class="warning-box">
-
-            <h3>
-                الحصص التي تحتاج إلى مراجعة
-            </h3>
-
-            <div class="table-wrapper">
-
-            <table>
-
-                <thead>
-
-                    <tr>
-
-                        <th>
-                            المادة
-                        </th>
-
-                        <th>
-                            القسم
-                        </th>
-
-                        <th>
-                            الأستاذ
-                        </th>
-
-                    </tr>
-
-                </thead>
-
-                <tbody>
-
+        <div id="unscheduledLessonsArea" class="warning-box">
+            <h3>الحصص التي تحتاج إلى مراجعة</h3>
     `;
 
+    if(result.diagnostics && result.diagnostics.message){
+        html += `<p><strong>تشخيص المحرك:</strong> ${result.diagnostics.message}</p>`;
+    }
+
+    html += `
+            <div class="table-wrapper">
+            <table>
+                <thead>
+                    <tr>
+                        <th>المادة</th>
+                        <th>القسم</th>
+                        <th>الأستاذ</th>
+                    </tr>
+                </thead>
+                <tbody>
+    `;
 
     lessons.forEach(lesson=>{
-
         html += `
-
             <tr>
-
-                <td>
-                    ${lesson.isGuided ? `أعمال موجهة: ${lesson.subject}` : lesson.subject}
-                </td>
-
-                <td>
-                    ${lesson.className}
-                </td>
-
-                <td>
-                    ${getLessonTeachers(lesson).map(teacher=>teacher.id).join(" / ")}
-                </td>
-
+                <td>${lesson.isGuided ? `أعمال موجهة: ${lesson.subject}` : lesson.subject}</td>
+                <td>${lesson.className}</td>
+                <td>${getLessonTeachers(lesson).map(teacher=>teacher.id).join(" / ")}</td>
             </tr>
-
         `;
-
     });
 
-
-    html +=`
-
+    html += `
                 </tbody>
-
             </table>
-
             </div>
-
         </div>
-
     `;
 
-
-    document
-        .getElementById(
-            "resultsArea"
-        )
-        .style.display="block";
-
+    const stats=document.getElementById("generationStats");
+    if(stats) stats.insertAdjacentHTML("afterend",html);
+    document.getElementById("resultsArea").style.display="block";
     if(!result.complete){
         document.getElementById("generationPanel").style.display="block";
     }
