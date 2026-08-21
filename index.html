@@ -5394,6 +5394,55 @@ function distributeScheduleAsync(onProgress,onDone,options={}){
 }
 
 /* =========================================================
+   38. مؤقت إنشاء الجداول
+========================================================= */
+
+function formatGenerationTime(totalSeconds){
+
+    const minutes=Math.floor(totalSeconds/60);
+    const seconds=totalSeconds%60;
+    return String(minutes).padStart(2,"0") + ":" + String(seconds).padStart(2,"0");
+
+}
+
+function updateGenerationTimer(){
+
+    const elapsed=Math.floor((Date.now()-generationStartedAt)/1000);
+    const timer=document.getElementById("generationElapsed");
+    if(timer) timer.innerText=formatGenerationTime(elapsed);
+
+}
+
+function startGenerationTimer(){
+
+    generationStartedAt=Date.now();
+    clearInterval(generationTimer);
+    updateGenerationTimer();
+    generationTimer=setInterval(updateGenerationTimer,250);
+
+    const label=document.getElementById("generationProgressLabel");
+    const hint=document.getElementById("generationProgressHint");
+    if(label) label.innerText="البحث عن توزيع كامل...";
+    if(hint) hint.innerText="الوقت المعروض هو الوقت المنقضي. لن يتم اعتماد جدول جزئي.";
+
+}
+
+function stopGenerationTimer(completed=false){
+
+    clearInterval(generationTimer);
+    generationTimer=null;
+    updateGenerationTimer();
+
+    const label=document.getElementById("generationProgressLabel");
+    const hint=document.getElementById("generationProgressHint");
+    if(label) label.innerText=completed ? "اكتمل التوزيع" : "انتهى البحث دون حل كامل";
+    if(hint) hint.innerText=completed
+        ? "تم توزيع جميع الحصص بنجاح."
+        : "عدّل القيود ثم أعد المحاولة؛ لن يتم اعتماد جدول ناقص.";
+
+}
+
+/* =========================================================
    39. تشغيل التوليد
 ========================================================= */
 
