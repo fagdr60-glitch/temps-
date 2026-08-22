@@ -4761,15 +4761,6 @@ function periodScore(
 
     let score=0;
 
-    // التربية البدنية مدتها ساعتان؛ نفضّل بدايتها من الحصة الثانية
-    // عندما تكون الفترة متاحة، مع السماح ببدايات أخرى عند وجود تعارض.
-    if(lesson.subject==="التربية البدنية" &&
-       (lesson.duration || 1)===2 &&
-       period.type==="am"){
-        if(period.index===2) score+=6;
-        else if(period.index===1) score+=1;
-    }
-
 
     /*
      * التفضيل الصباحي
@@ -4869,6 +4860,30 @@ function periodScore(
 
 }
 
+
+function preferPhysicalEducationSecondStart(lessons,assignments,candidatePool){
+    const physicalLessons=lessons.filter(lesson=>
+        lesson.subject==="التربية البدنية" && (lesson.duration || 1)===2
+    );
+    let moved=0;
+    for(const lesson of physicalLessons){
+        const current=assignments.get(lesson.id);
+        if(!current || (current.period.type==="am" && current.period.index===2)) continue;
+        const preferred=(candidatePool.get(lesson.id) || []).find(candidate=>
+            candidate.period.type==="am" && candidate.period.index===2
+        );
+        if(!preferred) continue;
+        assignments.delete(lesson.id);
+        const withoutLesson=buildHybridSchedule(lessons,assignments);
+        if(canPlaceLesson(lesson,preferred.period,withoutLesson)){
+            assignments.set(lesson.id,preferred);
+            moved++;
+        }else{
+            assignments.set(lesson.id,current);
+        }
+    }
+    return moved;
+}
 
 let hybridGenerationPreferences = null;
 
@@ -5071,12 +5086,7 @@ function buildHybridInitialAssignments(lessons,candidatePool){
             break;
         }
 
-        const isPhysicalEducation=lesson.subject==="التربية البدنية" &&
-            (lesson.duration || 1)===2;
-        const trialCandidates=isPhysicalEducation
-            ? candidates
-            : hybridShuffle(candidates).slice(0,3);
-        const trials=trialCandidates.map(candidate=>{
+        const trials=hybridShuffle(candidates).slice(0,3).map(candidate=>{
             assignments.set(lesson.id,candidate);
             const analysis=evaluateHybridAssignments(lessons,assignments);
             assignments.delete(lesson.id);
@@ -5087,10 +5097,7 @@ function buildHybridInitialAssignments(lessons,candidatePool){
 
         trials.sort((left,right)=>left.cost-right.cost);
         const topCount=Math.min(3,trials.length);
-        const selected=isPhysicalEducation
-            ? trials[0].candidate
-            : trials[hybridRandomInt(topCount)].candidate;
-        assignments.set(lesson.id,selected);
+        assignments.set(lesson.id,trials[hybridRandomInt(topCount)].candidate);
     }
 
     return {assignments,impossibleLesson};
@@ -5680,6 +5687,7 @@ function createHybridSearch(options={}){
     state.hardBuildNodes=hardInitial.nodes || 0;
     if(hardInitial.success){
         state.assignments=hardInitial.assignments;
+        preferPhysicalEducationSecondStart(lessons,state.assignments,candidatePool);
         state.analysis=evaluateHybridAssignments(lessons,state.assignments);
         state.bestAssignments=cloneHybridAssignments(state.assignments);
         state.bestAnalysis=state.analysis;
