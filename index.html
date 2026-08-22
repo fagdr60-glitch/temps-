@@ -4761,6 +4761,15 @@ function periodScore(
 
     let score=0;
 
+    // التربية البدنية مدتها ساعتان؛ نفضّل بدايتها من الحصة الثانية
+    // عندما تكون الفترة متاحة، مع السماح ببدايات أخرى عند وجود تعارض.
+    if(lesson.subject==="التربية البدنية" &&
+       (lesson.duration || 1)===2 &&
+       period.type==="am"){
+        if(period.index===2) score+=6;
+        else if(period.index===1) score+=1;
+    }
+
 
     /*
      * التفضيل الصباحي
@@ -5062,7 +5071,12 @@ function buildHybridInitialAssignments(lessons,candidatePool){
             break;
         }
 
-        const trials=hybridShuffle(candidates).slice(0,3).map(candidate=>{
+        const isPhysicalEducation=lesson.subject==="التربية البدنية" &&
+            (lesson.duration || 1)===2;
+        const trialCandidates=isPhysicalEducation
+            ? candidates
+            : hybridShuffle(candidates).slice(0,3);
+        const trials=trialCandidates.map(candidate=>{
             assignments.set(lesson.id,candidate);
             const analysis=evaluateHybridAssignments(lessons,assignments);
             assignments.delete(lesson.id);
@@ -5073,7 +5087,10 @@ function buildHybridInitialAssignments(lessons,candidatePool){
 
         trials.sort((left,right)=>left.cost-right.cost);
         const topCount=Math.min(3,trials.length);
-        assignments.set(lesson.id,trials[hybridRandomInt(topCount)].candidate);
+        const selected=isPhysicalEducation
+            ? trials[0].candidate
+            : trials[hybridRandomInt(topCount)].candidate;
+        assignments.set(lesson.id,selected);
     }
 
     return {assignments,impossibleLesson};
